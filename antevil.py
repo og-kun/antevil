@@ -24,6 +24,7 @@ import os
 import signal
 import socket
 import struct
+import tempfile
 import subprocess
 import sys
 import threading
@@ -355,6 +356,20 @@ def estimate_load_gb(manifest, ctx: int, models_dir: Path | None = None):
         if measured_scaled >= estimate:
             return measured_scaled, "measured"
     return estimate, basis
+
+
+def _stderr_tail(errlog, limit=500) -> str:
+    try:
+        errlog.seek(0)
+        text = errlog.read().decode("utf-8", "replace").strip()
+        return text[-limit:] if text else "(no stderr)"
+    except Exception:
+        return "(stderr unreadable)"
+    finally:
+        try:
+            errlog.close()
+        except Exception:
+            pass
 
 
 def _urlopen_local(req, timeout=None):
@@ -755,18 +770,22 @@ class ModelManager:
         budget = manifest.get("thinking", {}).get("budget")
         if isinstance(budget, int):
             cmd += ["--reasoning-budget", str(budget)]
+        # Child stderr to a temp file so a failed load reports WHY
+        # (missing dylib, bad flag, bind error) instead of a bare timeout.
+        errlog = tempfile.TemporaryFile()
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    **_popen_kwargs())
+                                    stderr=errlog, **_popen_kwargs())
         except OSError as e:
+            errlog.close()
             raise RuntimeError(f"cannot spawn llama-server ({binary}): {e}")
         deadline = time.time() + float(self.config.get("health_timeout_s", 120))
         while time.time() < deadline:
             if proc.poll() is not None:
                 raise RuntimeError(
                     f"llama-server for {manifest['name']} exited during "
-                    f"load (code {proc.returncode})")
+                    f"load (code {proc.returncode}): "
+                    f"{_stderr_tail(errlog)}")
             try:
                 with _urlopen_local(
                         f"http://127.0.0.1:{port}/health", timeout=2) as r:
@@ -778,7 +797,8 @@ class ModelManager:
             proc.kill()
             raise RuntimeError(
                 f"llama-server for {manifest['name']} not healthy within "
-                f"{self.config.get('health_timeout_s', 120)}s")
+                f"{self.config.get('health_timeout_s', 120)}s: "
+                f"{_stderr_tail(errlog)}")
         pinned = manifest["name"] in self.config.get("pinned", [])
         return LoadedModel(manifest, proc, port, ctx, estimate, basis,
                            pinned=pinned)

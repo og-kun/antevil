@@ -52,7 +52,7 @@ class DaemonFixture(unittest.TestCase):
             "root": str(root), "models_dir": str(self.models_dir),
             "audit_log": str(root / "audit.log"),
             "bind": "127.0.0.1", "port": 0, "budget_gb": self.budget,
-            "llama_server_bin": str(stub), "health_timeout_s": 60,
+            "llama_server_bin": str(stub), "health_timeout_s": 20,
             "pinned": self.pinned,
         }
         self.app = antevil.Antevil(self.config)
