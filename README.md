@@ -154,17 +154,27 @@ carries its schema-bound header, validated before execution.
 
 ## Status
 
-**v0.1.0 — MVP.** Registry + manifests, load/unload/LRU-evict by memory,
+**v0.2.0 — MVP + calibration + Windows.** Registry + manifests, load/unload/LRU-evict by memory,
 memory guard with refusal, Ollama + OpenAI shims, native `/antevil/v1`
 API + client, thinking passthrough streaming, private-bind refusal,
 hash-chained audit, .hum tool-envelope basics, CLI.
 
-Verified against a real `llama-server` and a real 3B GGUF model (chat,
-streaming, think-refusal, over-budget refusal, audit verify). Known gap:
-the load estimate undercounts measured RSS (~1.6 GB on the test model) —
-measured-RSS write-back calibration is next. Thinking-model streaming is
-covered by tests against a stub; live verification with a reasoning model
-is pending.
+Verified against a real `llama-server` and real GGUF models on Linux and
+macOS (chat, streaming, think-refusal, over-budget refusal, audit verify).
+After each real load the child's measured RSS is written back to the
+manifest (`measured_load_gb`/`measured_ctx`, only ever raised), and future
+estimates take max(weights+KV arithmetic, measured scaled to ctx) — a
+small measured value never shrinks the guard.
+
+**Windows:** supported in code — `llama-server.exe` resolution (bare name,
+extensionless path, `.bat`/`.cmd` via `%COMSPEC%`), working-set RSS via
+psapi (`GetProcessMemoryInfo`, ctypes stdlib; unreadable RSS leaves the
+labelled weights+KV estimate in charge), no-console-window child spawn,
+SIGINT/SIGTERM/SIGBREAK clean shutdown, `~/.antevil` layout under the user
+profile. Verified by the test suite on `windows-latest` CI; not yet
+smoke-tested against a real model on a Windows machine. Thinking-model
+streaming is covered by tests against a stub; live verification with a
+reasoning model is pending.
 
 Roadmap: approval tokens for writes, daemon identity + signing,
 multi-node routing (proxy to the node holding the model, envelope intact),

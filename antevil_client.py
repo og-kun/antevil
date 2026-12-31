@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Native antevil client (stdlib only) for agents and applications.
+"""Native antevil client (stdlib only) for agents.
 
 Envelope-first: chat and tool calls are wrapped in schema-bound headers
-with argument hashes — no bare payloads, ever (the no-bare-payload rule).
+with argument hashes — no bare payloads, ever (the bare-payload rule).
 
     from antevil_client import AntevilClient
     c = AntevilClient("http://100.64.0.10:11434")
     for event in c.chat("granite4-tiny", [{"role": "user",
                         "content": "17*24?"}], think=False,
-                        hum={"requester": "my-agent", "comrad": "agent-1",
+                        hum={"requester": "agent-1", "comrad": "Agent",
                              "purpose": "analyst review",
                              "budget": {"max_tokens": 2048}}):
         print(event)   # {"type": "thinking"|"content"|"done", ...}

@@ -21,6 +21,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -33,7 +34,8 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+IS_WINDOWS = sys.platform.startswith("win")
 TOOL_SCHEMA = "antevil.tool/1"
 CHAT_SCHEMA = "antevil.chat/1"
 REGISTERED_TOOLS = {
@@ -161,6 +163,16 @@ def validate_manifest(m) -> list:
                                  and all(c in "0123456789abcdef"
                                          for c in sha.lower())):
         errors.append("sha256 must be 64 hex characters")
+    measured = m.get("measured_load_gb")
+    if measured is not None and not (
+            isinstance(measured, (int, float))
+            and not isinstance(measured, bool) and measured > 0):
+        errors.append("measured_load_gb must be a positive number")
+    measured_ctx = m.get("measured_ctx")
+    if measured_ctx is not None and not (
+            isinstance(measured_ctx, int)
+            and not isinstance(measured_ctx, bool) and measured_ctx > 0):
+        errors.append("measured_ctx must be a positive integer")
     if m.get("status", "ready") not in ("ready", "broken"):
         errors.append("status must be 'ready' or 'broken'")
     return errors
@@ -174,19 +186,134 @@ def thinking_supported(manifest) -> bool:
 # Memory guard arithmetic (§6)
 # --------------------------------------------------------------------------
 
+def _windows_rss_gb(pid: int):
+    """Working-set size via psapi GetProcessMemoryInfo (ctypes, stdlib).
+
+    Returns GB or None. Split out so tests can mock it / the ctypes layer.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESS_MEMORY_COUNTERS_EX(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD),
+                        ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                        ("PrivateUsage", ctypes.c_size_t)]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        # PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ
+        handle = kernel32.OpenProcess(0x1000 | 0x0010, False, int(pid))
+        if not handle:
+            return None
+        try:
+            counters = PROCESS_MEMORY_COUNTERS_EX()
+            counters.cb = ctypes.sizeof(counters)
+            ok = psapi.GetProcessMemoryInfo(
+                handle, ctypes.byref(counters), counters.cb)
+            if not ok or not counters.WorkingSetSize:
+                return None
+            return round(counters.WorkingSetSize / 1e9, 3)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return None
+
+
+def resolve_llama_server_cmd(binary: str) -> list:
+    """Argv prefix for the configured llama-server binary, per platform.
+
+    Windows: bare ``llama-server`` -> ``llama-server.exe``; a configured
+    path without extension gains ``.exe`` when that file exists; ``.bat``/
+    ``.cmd`` wrappers run through ``%COMSPEC% /c`` (CreateProcess cannot
+    exec batch files directly). A ``.py`` binary runs under this Python on
+    every platform (also how the test stub is spawned).
+    """
+    binary = str(binary)
+    lower = binary.lower()
+    if lower.endswith(".py"):
+        return [sys.executable, binary]
+    if IS_WINDOWS:
+        if lower.endswith((".bat", ".cmd")):
+            return [os.environ.get("COMSPEC", "cmd.exe"), "/c", binary]
+        if lower == "llama-server":
+            return ["llama-server.exe"]
+        if not lower.endswith(".exe") and Path(binary + ".exe").exists():
+            return [binary + ".exe"]
+    return [binary]
+
+
+def _popen_kwargs() -> dict:
+    """Platform Popen kwargs: no console window flash on Windows."""
+    if IS_WINDOWS:
+        return {"creationflags": 0x08000000}  # CREATE_NO_WINDOW
+    return {}
+
+
+def _install_signal_handlers():
+    """SIGINT/SIGTERM (+SIGBREAK on Windows) -> KeyboardInterrupt, so
+    serve()'s finally-block unloads children and closes the audit log
+    on every platform. Returns the signal names installed."""
+    def _raise(signum, frame):
+        raise KeyboardInterrupt
+    installed = []
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _raise)
+            installed.append(name)
+        except (ValueError, OSError):
+            pass  # not main thread / unsupported: KeyboardInterrupt remains
+    return installed
+
+
+def process_rss_gb(pid: int):
+    """Resident set size of a child process in GB, or None if unreadable.
+
+    Windows psapi working set; Linux /proc; `ps` fallback covers macOS.
+    None (unreadable) leaves the labelled weights+KV estimate in charge. RSS includes mmap'd weights, KV cache, and runtime — exactly
+    the gap the weights+KV estimate undercounted in the 2026-12-31 smoke
+    test (estimate 2.23 GB vs RSS 3.85 GB for llama3.2-3b).
+    """
+    if IS_WINDOWS:
+        return _windows_rss_gb(pid)
+    try:
+        for line in Path(f"/proc/{int(pid)}/status").read_text(
+                encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("VmRSS:"):
+                return round(int(line.split()[1]) * 1024 / 1e9, 3)
+    except Exception:
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "rss=", "-p", str(int(pid))],
+                             capture_output=True, text=True, timeout=5)
+        kb = int(out.stdout.strip())
+        if kb > 0:
+            return round(kb * 1024 / 1e9, 3)
+    except Exception:
+        pass
+    return None
+
+
 def estimate_load_gb(manifest, ctx: int, models_dir: Path | None = None):
     """Return (estimate_gb, basis). Estimate includes 10% headroom.
 
     Basis is labelled honestly: 'measured', 'weights+kv', or 'heuristic'.
+    When a measured RSS exists (written back after a real load), the
+    estimate is max(weights+KV estimate, measured scaled to ctx) — a
+    small measured value never shrinks the guard below the arithmetic
+    estimate, and a large measured value raises it to reality.
     """
-    measured = manifest.get("measured_load_gb")
-    if isinstance(measured, (int, float)) and measured > 0:
-        # Measured at default_ctx; scale only the KV-ish share crudely by
-        # ctx ratio if a different ctx is requested.
-        ratio = ctx / manifest["default_ctx"] if manifest.get(
-            "default_ctx") else 1.0
-        return round(float(measured) * (0.85 + 0.15 * ratio), 3), "measured"
-
     weights = manifest.get("weights_gb")
     if not isinstance(weights, (int, float)) or weights <= 0:
         weights = None
@@ -215,7 +342,19 @@ def estimate_load_gb(manifest, ctx: int, models_dir: Path | None = None):
         kv = float(manifest.get("params_b", 7)) * 0.02 * ctx / 32768.0
         basis = "heuristic" if basis == "heuristic" else "weights+kv-heuristic"
 
-    return round((float(weights) + kv) * 1.10, 3), basis
+    estimate = round((float(weights) + kv) * 1.10, 3)
+    measured = manifest.get("measured_load_gb")
+    if (isinstance(measured, (int, float))
+            and not isinstance(measured, bool) and measured > 0):
+        # Measured RSS at measured_ctx (default_ctx for older manifests);
+        # scale only the KV-ish share crudely by ctx ratio.
+        base_ctx = manifest.get("measured_ctx") or manifest.get(
+            "default_ctx") or ctx
+        ratio = ctx / base_ctx if base_ctx else 1.0
+        measured_scaled = round(float(measured) * (0.85 + 0.15 * ratio), 3)
+        if measured_scaled >= estimate:
+            return measured_scaled, "measured"
+    return estimate, basis
 
 
 class MemoryRefusal(Exception):
@@ -334,6 +473,36 @@ class Registry:
         self.manifests[manifest["name"]] = manifest
         return manifest
 
+    def update_manifest(self, name: str, updates: dict) -> dict:
+        """Persist measured facts (e.g. RSS write-back) into a manifest.
+
+        The on-disk manifest is re-read first so a concurrent registry
+        reload cannot lose fields; the merged manifest must still
+        validate or nothing is written.
+        """
+        manifest = self.get(name)
+        if manifest is None:
+            raise KeyError(f"model not registered: {name}")
+        path = self.models_dir / f"{manifest['name']}.json"
+        merged = dict(manifest)
+        if path.exists():
+            try:
+                merged.update(json.loads(path.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+        merged.update(updates)
+        errs = validate_manifest(merged)
+        if errs:
+            raise ValueError("; ".join(errs))
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(merged, indent=2) + "\n",
+                       encoding="utf-8")
+        tmp.replace(path)
+        manifest.update(merged)
+        self.manifests[manifest["name"]] = manifest
+        return manifest
+
 
 # --------------------------------------------------------------------------
 # GGUF metadata (minimal reader for `register`; §7 step 1)
@@ -404,6 +573,7 @@ class LoadedModel:
     estimate_gb: float
     basis: str
     pinned: bool = False
+    measured_rss_gb: float | None = None
     last_used: float = field(default_factory=time.time)
     inflight: int = 0
 
@@ -432,6 +602,7 @@ class ModelManager:
             out.append({
                 "name": m.name, "model": m.name, "ctx": m.ctx,
                 "size_gb": m.estimate_gb, "estimate_basis": m.basis,
+                "measured_rss_gb": m.measured_rss_gb,
                 "pinned": m.pinned, "inflight": m.inflight,
                 "alive": alive,
                 "expires_at": None if m.pinned else int(
@@ -491,11 +662,59 @@ class ModelManager:
                 self._unload_locked(victim, reason="evict-lru")
 
             loaded = self._spawn(manifest, ctx, estimate, basis)
+            self._calibrate(loaded)
             self.loaded[loaded.name] = loaded
             self.audit.append("model.load", model=loaded.name, ctx=ctx,
-                              estimate_gb=estimate, basis=basis,
+                              estimate_gb=loaded.estimate_gb,
+                              basis=loaded.basis,
+                              measured_rss_gb=loaded.measured_rss_gb,
                               evicted=evicted)
             return loaded
+
+    def _calibrate(self, loaded: LoadedModel):
+        """Measure child RSS after load; write it back to the manifest.
+
+        First real load records measured_load_gb/measured_ctx so the
+        next load's guard uses max(estimate, measured) instead of the
+        weights+KV arithmetic that undercounted RSS by ~1.6 GB in the
+        reference smoke test. Later loads only raise the recorded value
+        (at the same ctx), never lower it on a lucky reading. The
+        loaded model's accounting size becomes max(estimate, RSS) so
+        loaded_total_gb() reflects reality immediately. Calibration
+        failure is reported in the audit log, never fatal to the load.
+        """
+        if not self.config.get("calibrate_rss", True):
+            return
+        try:
+            rss = process_rss_gb(loaded.proc.pid)
+        except Exception:
+            rss = None
+        if not rss or rss <= 0:
+            self.audit.append("model.calibrate.failed",
+                              model=loaded.name,
+                              error="RSS unreadable after load")
+            return
+        loaded.measured_rss_gb = rss
+        if rss > loaded.estimate_gb:
+            loaded.estimate_gb = rss
+            loaded.basis = "measured"
+        manifest = loaded.manifest
+        prev = manifest.get("measured_load_gb")
+        if prev is None or rss > float(prev):
+            try:
+                self.registry.update_manifest(loaded.name, {
+                    "measured_load_gb": rss,
+                    "measured_ctx": loaded.ctx,
+                    "measured_at": now_iso(),
+                })
+            except Exception as e:
+                self.audit.append("model.calibrate.failed",
+                                  model=loaded.name,
+                                  error=f"manifest write-back: {e}")
+                return
+        self.audit.append("model.calibrate", model=loaded.name,
+                          measured_rss_gb=rss, ctx=loaded.ctx,
+                          estimate_gb=loaded.estimate_gb)
 
     def _eviction_candidate(self):
         idle = [m for m in self.loaded.values()
@@ -518,7 +737,7 @@ class ModelManager:
                     f"or corrupt; failing closed")
         port = free_port()
         binary = self.config.get("llama_server_bin", "llama-server")
-        cmd = [binary, "--model", str(model_path),
+        cmd = resolve_llama_server_cmd(binary) + ["--model", str(model_path),
                "--host", "127.0.0.1", "--port", str(port),
                "--ctx-size", str(ctx), "--jinja",
                "--reasoning-format", "deepseek", "--parallel", "1"]
@@ -530,7 +749,8 @@ class ModelManager:
             cmd += ["--reasoning-budget", str(budget)]
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL)
+                                    stderr=subprocess.DEVNULL,
+                                    **_popen_kwargs())
         except OSError as e:
             raise RuntimeError(f"cannot spawn llama-server ({binary}): {e}")
         deadline = time.time() + float(self.config.get("health_timeout_s", 120))
@@ -594,6 +814,51 @@ class ModelManager:
 # API translation (§3, §5). Pure functions, contract-tested.
 # --------------------------------------------------------------------------
 
+def _messages_to_openai(messages) -> list:
+    """Ollama-shape messages -> OpenAI shape for llama-server.
+
+    Assistant tool_calls carry arguments as a dict in Ollama shape and
+    as a JSON string in OpenAI shape; tool results need a
+    tool_call_id in OpenAI shape (Ollama omits it). Ids are synthesized
+    deterministically by position when absent so a tool result can be
+    bound to the preceding call."""
+    out = []
+    last_call_ids: list[str] = []
+    tool_idx = 0
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            out.append(msg)
+            continue
+        m = dict(msg)
+        calls = m.get("tool_calls")
+        if calls:
+            converted = []
+            last_call_ids = []
+            for i, call in enumerate(calls):
+                fn = dict((call or {}).get("function") or {})
+                args = fn.get("arguments")
+                if isinstance(args, dict):
+                    fn["arguments"] = json.dumps(args)
+                elif args is None:
+                    fn["arguments"] = "{}"
+                cid = (call or {}).get("id") or f"call_{len(out)}_{i}"
+                last_call_ids.append(cid)
+                converted.append({"id": cid, "type": "function",
+                                  "function": fn})
+            m["tool_calls"] = converted
+            tool_idx = 0
+            if m.get("content") is None:
+                m["content"] = ""
+        if m.get("role") == "tool" and not m.get("tool_call_id"):
+            if tool_idx < len(last_call_ids):
+                m["tool_call_id"] = last_call_ids[tool_idx]
+            else:
+                m["tool_call_id"] = "call_0"
+            tool_idx += 1
+        out.append(m)
+    return out
+
+
 def ollama_chat_to_openai(payload: dict, manifest: dict) -> dict:
     think = payload.get("think")
     if think and not thinking_supported(manifest):
@@ -605,14 +870,113 @@ def ollama_chat_to_openai(payload: dict, manifest: dict) -> dict:
                 **{k: options[k] for k in
                    ("temperature", "top_p", "top_k") if k in options}}
     body = {"model": manifest["name"],
-            "messages": payload.get("messages") or [],
+            "messages": _messages_to_openai(payload.get("messages")),
             "stream": bool(payload.get("stream", True)),
             **sampling}
+    if payload.get("tools"):
+        body["tools"] = payload["tools"]
+    if payload.get("tool_choice") is not None:
+        body["tool_choice"] = payload["tool_choice"]
     if options.get("num_predict"):
         body["max_tokens"] = options["num_predict"]
     if think is not None and thinking_supported(manifest):
         body["chat_template_kwargs"] = {"enable_thinking": bool(think)}
     return body
+
+
+def _tool_calls_to_ollama(calls) -> list:
+    """OpenAI tool_calls -> Ollama shape (arguments as a dict)."""
+    out = []
+    for call in calls or []:
+        fn = (call or {}).get("function") or {}
+        name = fn.get("name")
+        if not name:
+            continue
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except ValueError:
+                args = {"_raw": args}
+        if not isinstance(args, dict):
+            args = {"_raw": args}
+        entry = {"function": {"name": name, "arguments": args}}
+        if (call or {}).get("id"):
+            entry["id"] = call["id"]
+        out.append(entry)
+    return out
+
+
+def extract_text_tool_calls(content: str, allowed_names) -> list:
+    """Some GGUF chat templates (qwen2.5-coder via llama-server)
+    emit tool calls as text — e.g. <xml>{"name": ..., "arguments":
+    {...}}</xml> — instead of native tool_calls. When tools were
+    requested, recover whole JSON call objects naming an allowed
+    tool; anything else stays plain content."""
+    if not content or not allowed_names:
+        return []
+    calls = []
+    decoder = json.JSONDecoder()
+    i = 0
+    while i < len(content):
+        start = content.find("{", i)
+        if start < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(content[start:])
+        except ValueError:
+            i = start + 1
+            continue
+        i = start + end
+        items = obj if isinstance(obj, list) else [obj]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") if isinstance(
+                item.get("function"), dict) else item
+            name = fn.get("name")
+            args = fn.get("arguments", {})
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args) if args.strip() else {}
+                except ValueError:
+                    continue
+            if name in allowed_names and isinstance(args, dict):
+                calls.append({"function": {"name": name,
+                                           "arguments": args}})
+    return calls
+
+
+class ToolCallAccumulator:
+    """Aggregate streamed OpenAI tool_call fragments by index.
+
+    llama-server streams name first, then argument JSON in fragments;
+    Ollama consumers expect whole calls. Fragments are held until the
+    stream ends, then emitted once in the final chunk."""
+
+    def __init__(self):
+        self._by_index: dict[int, dict] = {}
+
+    def feed(self, chunk: dict) -> None:
+        choices = chunk.get("choices") or []
+        if not choices:
+            return
+        delta = choices[0].get("delta") or choices[0].get("message") or {}
+        for call in delta.get("tool_calls") or []:
+            idx = call.get("index", len(self._by_index))
+            slot = self._by_index.setdefault(
+                idx, {"id": "", "function": {"name": "", "arguments": ""}})
+            if call.get("id"):
+                slot["id"] = call["id"]
+            fn = call.get("function") or {}
+            if fn.get("name"):
+                slot["function"]["name"] += fn["name"]
+            if fn.get("arguments"):
+                slot["function"]["arguments"] += fn["arguments"]
+
+    def ollama_calls(self) -> list:
+        return _tool_calls_to_ollama(
+            [self._by_index[k] for k in sorted(self._by_index)])
 
 
 def openai_delta_to_ollama(chunk: dict, model: str, done: bool = False) -> dict:
@@ -625,6 +989,9 @@ def openai_delta_to_ollama(chunk: dict, model: str, done: bool = False) -> dict:
     thinking = delta.get("reasoning_content")
     if thinking:
         msg["thinking"] = thinking
+    calls = _tool_calls_to_ollama(delta.get("tool_calls"))
+    if calls:
+        msg["tool_calls"] = calls
     out = {"model": model, "created_at": now_iso(), "message": msg,
            "done": done}
     if done:
@@ -655,7 +1022,7 @@ def tags_entry(manifest: dict, models_dir: Path) -> dict:
 
 
 # --------------------------------------------------------------------------
-# .hum tool envelope (§8 basics): no bare payloads — the bare-payload hole.
+# .hum tool envelope (§8 basics): no bare payloads — the classic bare-payload hole.
 # Every tool invocation carries a schema-bound header whose args_hash
 # matches the payload; anything else is refused and logged.
 # --------------------------------------------------------------------------
@@ -675,7 +1042,7 @@ def validate_tool_envelope(body, audit: AuditLog | None = None):
     if not isinstance(header, dict) or payload is None:
         refuse("bare payload refused: missing schema-bound header "
                "(schema id + version + argument hash required; "
-               "the bare-payload case)")
+               "the classic bare-payload case)")
     if header.get("schema") != TOOL_SCHEMA:
         refuse(f"unknown tool schema: {header.get('schema')!r} "
                f"(expected {TOOL_SCHEMA!r})")
@@ -917,6 +1284,14 @@ def make_handler(app: Antevil):
                 try:
                     out = openai_delta_to_ollama(result, manifest["name"],
                                                  done=True)
+                    if not out["message"].get("tool_calls"):
+                        allowed = {(t.get("function") or {}).get("name")
+                                   for t in payload.get("tools") or []}
+                        calls = extract_text_tool_calls(
+                            out["message"].get("content") or "", allowed)
+                        if calls:
+                            out["message"]["tool_calls"] = calls
+                            out["message"]["content"] = ""
                     self._send_json(out, headers=headers)
                 finally:
                     self._finish(loaded, started,
@@ -930,15 +1305,36 @@ def make_handler(app: Antevil):
                 self.send_header(k, v)
             self.end_headers()
             last = {}
+            tool_acc = ToolCallAccumulator()
+            content_parts = []
             try:
                 for chunk in result:
                     last = chunk
-                    line = (json.dumps(openai_delta_to_ollama(
-                        chunk, manifest["name"])) + "\n").encode()
+                    tool_acc.feed(chunk)
+                    _d = ((chunk.get("choices") or [{}])[0].get("delta")
+                          or {})
+                    if _d.get("content"):
+                        content_parts.append(_d["content"])
+                    out_chunk = openai_delta_to_ollama(
+                        chunk, manifest["name"])
+                    # Tool-call fragments are held and emitted whole
+                    # in the final chunk (Ollama shape).
+                    out_chunk["message"].pop("tool_calls", None)
+                    line = (json.dumps(out_chunk) + "\n").encode()
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(line), line))
                     self.wfile.flush()
-                final = (json.dumps(openai_delta_to_ollama(
-                    last, manifest["name"], done=True)) + "\n").encode()
+                final_obj = openai_delta_to_ollama(
+                    last, manifest["name"], done=True)
+                final_obj["message"].pop("tool_calls", None)
+                calls = tool_acc.ollama_calls()
+                if not calls:
+                    allowed = {(t.get("function") or {}).get("name")
+                               for t in payload.get("tools") or []}
+                    calls = extract_text_tool_calls(
+                        "".join(content_parts), allowed)
+                if calls:
+                    final_obj["message"]["tool_calls"] = calls
+                final = (json.dumps(final_obj) + "\n").encode()
                 self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n"
                                  % (len(final), final))
             finally:
@@ -995,9 +1391,9 @@ def make_handler(app: Antevil):
             self._send_json({
                 "model": manifest["name"], "manifest": manifest,
                 "details": tags_entry(manifest, app.models_dir)["details"],
-                "capabilities": (["completion", "thinking"]
+                "capabilities": (["completion", "tools", "thinking"]
                                  if thinking_supported(manifest)
-                                 else ["completion"]),
+                                 else ["completion", "tools"]),
             })
 
         # -- OpenAI face --------------------------------------------------------
@@ -1016,6 +1412,10 @@ def make_handler(app: Antevil):
             chat_payload["options"] = {
                 k: v for k, v in chat_payload["options"].items()
                 if v is not None}
+            if payload.get("tools"):
+                chat_payload["tools"] = payload["tools"]
+            if payload.get("tool_choice") is not None:
+                chat_payload["tool_choice"] = payload["tool_choice"]
             loaded, body, result, started = self._run_chat(
                 chat_payload, manifest, ctx)
             if not body["stream"]:
@@ -1265,6 +1665,7 @@ def serve(config: dict):
                      budget_gb=app.manager.budget_gb)
     for s in servers[1:]:
         threading.Thread(target=s.serve_forever, daemon=True).start()
+    _install_signal_handlers()
     print(f"antevil {VERSION} serving on "
           f"{[s.server_address for s in servers]} "
           f"budget {app.manager.budget_gb} GB", flush=True)

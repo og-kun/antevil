@@ -49,7 +49,7 @@ class TestNativeApi(DaemonFixture):
         events = list(self.client.chat(
             "thinker", [{"role": "user", "content": "17*24?"}],
             think=True,
-            hum={"requester": "my-agent", "comrad": "agent-1",
+            hum={"requester": "agent-1", "comrad": "Agent",
                  "purpose": "test", "budget": {"max_tokens": 64}}))
         types = [e["type"] for e in events]
         self.assertEqual(types, ["thinking", "content", "done"])
@@ -60,8 +60,8 @@ class TestNativeApi(DaemonFixture):
         self.assertTrue(audit["chain_ok"])
         infer = [e for e in audit["entries"]
                  if e["event"] == "infer.chat"][-1]
-        self.assertEqual(infer["requester"], "my-agent")
-        self.assertEqual(infer["comrad"], "agent-1")
+        self.assertEqual(infer["requester"], "agent-1")
+        self.assertEqual(infer["comrad"], "Agent")
         self.assertNotIn("17*24", json.dumps(audit))
 
     def test_chat_nonstream(self):

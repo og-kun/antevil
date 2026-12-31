@@ -45,9 +45,9 @@ class DaemonFixture(unittest.TestCase):
         root = Path(self.tmp.name)
         self.models_dir = root / "models"
         self.models_dir.mkdir()
-        stub = root / "llama-server"
-        stub.write_text(f"#!/bin/sh\nexec {sys.executable} {STUB} \"$@\"\n")
-        stub.chmod(stub.stat().st_mode | stat.S_IEXEC)
+        # .py stub spawned via sys.executable on every platform
+        # (a /bin/sh wrapper cannot run on Windows).
+        stub = STUB
         self.config = {
             "root": str(root), "models_dir": str(self.models_dir),
             "audit_log": str(root / "audit.log"),
@@ -195,6 +195,48 @@ class TestMemoryGuard(DaemonFixture):
         # (4.2 + 0.01*32.768) * 1.10
         self.assertAlmostEqual(est, (4.2 + 0.32768) * 1.10, places=3)
         self.assertEqual(basis, "weights+kv")
+
+    def test_estimate_uses_max_of_estimate_and_measured(self):
+        # Measured larger than weights+KV: guard rises to reality
+        # (smoke test: estimate 2.23 GB, RSS 3.85 GB).
+        m = manifest(measured_load_gb=6.5, measured_ctx=32768)
+        est, basis = antevil.estimate_load_gb(m, 32768)
+        self.assertEqual(est, 6.5)
+        self.assertEqual(basis, "measured")
+        # Measured smaller: guard never shrinks below the arithmetic.
+        m = manifest(measured_load_gb=0.02, measured_ctx=32768)
+        est, basis = antevil.estimate_load_gb(m, 32768)
+        self.assertAlmostEqual(est, (4.2 + 0.32768) * 1.10, places=3)
+        self.assertEqual(basis, "weights+kv")
+        # Invalid measured values are refused at validation.
+        self.assertTrue(antevil.validate_manifest(
+            manifest(measured_load_gb=-1)))
+        self.assertTrue(antevil.validate_manifest(
+            manifest(measured_ctx=0)))
+
+    def test_rss_writeback_after_first_load(self):
+        self.add_model(manifest(name="calib-model", weights=1.0))
+        orig = antevil.process_rss_gb
+        antevil.process_rss_gb = lambda pid: 3.846
+        try:
+            loaded = self.app.manager.ensure_loaded("calib-model")
+        finally:
+            antevil.process_rss_gb = orig
+        self.assertEqual(loaded.measured_rss_gb, 3.846)
+        # Accounting reflects reality immediately (max of estimate/RSS).
+        self.assertEqual(loaded.estimate_gb, 3.846)
+        self.assertEqual(loaded.basis, "measured")
+        # Persisted to the manifest on disk and in the registry.
+        on_disk = json.loads(
+            (self.models_dir / "calib-model.json").read_text())
+        self.assertEqual(on_disk["measured_load_gb"], 3.846)
+        self.assertEqual(on_disk["measured_ctx"], 32768)
+        # Next load's estimate uses the measured value.
+        est, basis = antevil.estimate_load_gb(
+            self.app.registry.get("calib-model"), 32768)
+        self.assertEqual((est, basis), (3.846, "measured"))
+        ps = self.app.manager.ps()
+        self.assertEqual(ps[0]["measured_rss_gb"], 3.846)
 
     def test_refusal_with_numbers(self):
         self.add_model(manifest(name="huge-27b", weights=17.8))
@@ -364,6 +406,156 @@ class TestRegisterCli(unittest.TestCase):
             self.assertFalse(m["thinking"]["supported"])  # measured only
             rc = antevil.main(["--config", str(config), "audit", "verify"])
             self.assertEqual(rc, 0)
+
+
+class TestToolPassthrough(unittest.TestCase):
+    def test_tools_forwarded_and_messages_converted(self):
+        payload = {
+            "model": "m", "stream": True,
+            "tools": [{"type": "function", "function": {
+                "name": "workspace.list", "parameters": {"type": "object"}}}],
+            "messages": [
+                {"role": "user", "content": "list"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": "workspace.list",
+                                  "arguments": {"path": "."}}}]},
+                {"role": "tool", "content": "{\"ok\": true}"},
+            ],
+        }
+        body = antevil.ollama_chat_to_openai(payload, manifest())
+        self.assertEqual(body["tools"][0]["function"]["name"],
+                         "workspace.list")
+        call = body["messages"][1]["tool_calls"][0]
+        self.assertEqual(json.loads(call["function"]["arguments"]),
+                         {"path": "."})
+        self.assertEqual(body["messages"][2]["tool_call_id"], call["id"])
+
+    def test_streamed_fragments_aggregate(self):
+        acc = antevil.ToolCallAccumulator()
+        acc.feed({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {
+                "name": "workspace.list", "arguments": "{\"pa"}}]}}]})
+        acc.feed({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": "th\": \".\"}"}}]}}]})
+        calls = acc.ollama_calls()
+        self.assertEqual(calls, [{"function": {
+            "name": "workspace.list", "arguments": {"path": "."}},
+            "id": "c1"}])
+
+    def test_nonstream_tool_calls_converted(self):
+        chunk = {"choices": [{"message": {"content": "", "tool_calls": [
+            {"id": "c1", "function": {"name": "workspace.read",
+                                      "arguments": "{\"path\": \"a\"}"}}]},
+            "finish_reason": "tool_calls"}], "usage": {}}
+        out = antevil.openai_delta_to_ollama(chunk, "m", done=True)
+        self.assertEqual(
+            out["message"]["tool_calls"][0]["function"]["arguments"],
+            {"path": "a"})
+
+
+    def test_text_tool_call_recovered(self):
+        content = '<xml>\n{"name": "workspace.list", "arguments": {"path": "."}}\n</xml>'
+        calls = antevil.extract_text_tool_calls(content, {"workspace.list"})
+        self.assertEqual(calls[0]["function"]["arguments"], {"path": "."})
+        self.assertEqual(
+            antevil.extract_text_tool_calls(content, {"other.tool"}), [])
+
+
+class TestWindowsBranches(unittest.TestCase):
+    """Windows code paths, mocked — no Windows machine in this loop;
+    windows-latest CI is the real-platform check."""
+
+    def setUp(self):
+        self._win = antevil.IS_WINDOWS
+        antevil.IS_WINDOWS = True
+
+    def tearDown(self):
+        antevil.IS_WINDOWS = self._win
+
+    def test_resolve_bare_name_gains_exe(self):
+        self.assertEqual(antevil.resolve_llama_server_cmd("llama-server"),
+                         ["llama-server.exe"])
+        self.assertEqual(
+            antevil.resolve_llama_server_cmd(r"C:\tools\llama-server.exe"),
+            [r"C:\tools\llama-server.exe"])
+
+    def test_resolve_path_without_ext_gains_exe_when_present(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "llama-server"
+            Path(str(base) + ".exe").write_bytes(b"MZ")
+            self.assertEqual(antevil.resolve_llama_server_cmd(str(base)),
+                             [str(base) + ".exe"])
+
+    def test_resolve_batch_wrapper_via_comspec(self):
+        cmd = antevil.resolve_llama_server_cmd(r"C:\tools\llama.bat")
+        self.assertEqual(cmd[1:], ["/c", r"C:\tools\llama.bat"])
+
+    def test_resolve_py_stub_uses_this_python(self):
+        self.assertEqual(antevil.resolve_llama_server_cmd("stub.py"),
+                         [sys.executable, "stub.py"])
+
+    def test_popen_kwargs_no_console_window(self):
+        self.assertEqual(antevil._popen_kwargs(),
+                         {"creationflags": 0x08000000})
+        antevil.IS_WINDOWS = False
+        self.assertEqual(antevil._popen_kwargs(), {})
+
+    def test_rss_dispatches_to_psapi_branch(self):
+        orig = antevil._windows_rss_gb
+        antevil._windows_rss_gb = lambda pid: 3.846
+        try:
+            self.assertEqual(antevil.process_rss_gb(1234), 3.846)
+        finally:
+            antevil._windows_rss_gb = orig
+
+    def test_windows_rss_via_fake_ctypes(self):
+        import types
+        fake = types.ModuleType("ctypes")
+        fake_wintypes = types.ModuleType("ctypes.wintypes")
+        fake_wintypes.DWORD = int
+        fake.c_size_t = int
+        fake.Structure = object
+        fake.sizeof = lambda obj: 72
+        fake.byref = lambda obj: obj
+
+        class FakeDLL:
+            def __init__(self, name, use_last_error=False):
+                self.name = name
+            def OpenProcess(self, access, inherit, pid):
+                return 42
+            def CloseHandle(self, handle):
+                return True
+            def GetProcessMemoryInfo(self, handle, counters, cb):
+                counters.WorkingSetSize = 3_846_000_000
+                return True
+        fake.WinDLL = FakeDLL
+        saved = {k: sys.modules.get(k) for k in ("ctypes", "ctypes.wintypes")}
+        sys.modules["ctypes"] = fake
+        sys.modules["ctypes.wintypes"] = fake_wintypes
+        try:
+            self.assertEqual(antevil._windows_rss_gb(1234), 3.846)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_signal_handlers_install_and_restore(self):
+        import signal as signal_mod
+        old = {n: signal_mod.getsignal(getattr(signal_mod, n))
+               for n in ("SIGINT", "SIGTERM")
+               if hasattr(signal_mod, n)}
+        try:
+            installed = antevil._install_signal_handlers()
+            self.assertIn("SIGINT", installed)
+            handler = signal_mod.getsignal(signal_mod.SIGINT)
+            with self.assertRaises(KeyboardInterrupt):
+                handler(signal_mod.SIGINT, None)
+        finally:
+            for n, h in old.items():
+                signal_mod.signal(getattr(signal_mod, n), h)
+
 
 
 if __name__ == "__main__":
