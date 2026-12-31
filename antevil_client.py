@@ -70,7 +70,9 @@ class AntevilClient:
             self.base + path, data=data, method=method,
             headers={"Content-Type": "application/json"})
         try:
-            resp = urllib.request.urlopen(req, timeout=self.timeout)
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}))
+            resp = opener.open(req, timeout=self.timeout)
         except urllib.error.HTTPError as e:
             raw = e.read().decode()
             try:

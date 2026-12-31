@@ -357,6 +357,14 @@ def estimate_load_gb(manifest, ctx: int, models_dir: Path | None = None):
     return estimate, basis
 
 
+def _urlopen_local(req, timeout=None):
+    """urlopen bypassing env proxies: daemon<->child and CLI traffic is
+    loopback/tailnet only and must never route through HTTP_PROXY
+    (a proxied 127.0.0.1 call returns 502 on some CI/host setups)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(req, timeout=timeout)
+
+
 class MemoryRefusal(Exception):
     """Load refused before spawning, with the numbers (§6)."""
 
@@ -760,7 +768,7 @@ class ModelManager:
                     f"llama-server for {manifest['name']} exited during "
                     f"load (code {proc.returncode})")
             try:
-                with urllib.request.urlopen(
+                with _urlopen_local(
                         f"http://127.0.0.1:{port}/health", timeout=2) as r:
                     if r.status == 200:
                         break
@@ -1124,7 +1132,7 @@ class Antevil:
         req = urllib.request.Request(
             f"http://127.0.0.1:{loaded.port}/v1/chat/completions",
             data=data, headers={"Content-Type": "application/json"})
-        resp = urllib.request.urlopen(req, timeout=600)
+        resp = _urlopen_local(req, timeout=600)
         if not body.get("stream"):
             return json.loads(resp.read().decode())
         def gen():
@@ -1460,7 +1468,7 @@ def make_handler(app: Antevil):
             req = urllib.request.Request(
                 f"http://127.0.0.1:{loaded.port}/v1/embeddings", data=data,
                 headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=120) as r:
+            with _urlopen_local(req, timeout=120) as r:
                 self._send_json(json.loads(r.read().decode()))
 
         # -- native antevil API (/antevil/v1/*) ---------------------------------
@@ -1811,7 +1819,7 @@ def main(argv=None) -> int:
         return 0
     if args.cmd == "ps":
         try:
-            with urllib.request.urlopen(args.url + "/api/ps",
+            with _urlopen_local(args.url + "/api/ps",
                                         timeout=5) as r:
                 data = json.loads(r.read().decode())
         except Exception as e:
