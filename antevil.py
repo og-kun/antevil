@@ -259,6 +259,38 @@ def _popen_kwargs() -> dict:
     return {}
 
 
+def llama_server_env(binary: str, gpu_layers=None, base_env=None):
+    """Child env so a bundled llama-server actually sees its GPU.
+
+    Some distributions (Ollama's bundled llama-server) ship the ggml
+    CUDA backend in a sibling ``cuda_v*/libggml-cuda.so`` that ggml
+    does not find on its own: ``--n-gpu-layers N`` then silently runs
+    CPU-only (verified 2026-12-31: no VRAM use, ``--list-devices``
+    empty). When GPU layers are requested and such a backend sits
+    next to the binary, point GGML_BACKEND_PATH at it and put its
+    directory on LD_LIBRARY_PATH. An operator-set GGML_BACKEND_PATH
+    always wins; returns None (inherit env) when nothing applies."""
+    if IS_WINDOWS:
+        return None
+    if not (isinstance(gpu_layers, int) and gpu_layers > 0):
+        return None
+    env = dict(os.environ if base_env is None else base_env)
+    if env.get("GGML_BACKEND_PATH"):
+        return None
+    bindir = Path(str(binary)).expanduser().parent
+    if not bindir.is_absolute():
+        return None
+    candidates = sorted(bindir.glob("cuda_v*/libggml-cuda.so"))
+    if not candidates:
+        return None
+    backend = candidates[-1]
+    env["GGML_BACKEND_PATH"] = str(backend)
+    extra = [str(backend.parent), str(bindir)]
+    existing = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = ":".join(extra + ([existing] if existing else []))
+    return env
+
+
 def _install_signal_handlers():
     """SIGINT/SIGTERM (+SIGBREAK on Windows) -> KeyboardInterrupt, so
     serve()'s finally-block unloads children and closes the audit log
@@ -774,8 +806,9 @@ class ModelManager:
         # (missing dylib, bad flag, bind error) instead of a bare timeout.
         errlog = tempfile.TemporaryFile()
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                    stderr=errlog, **_popen_kwargs())
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=errlog,
+                env=llama_server_env(binary, gpu), **_popen_kwargs())
         except OSError as e:
             errlog.close()
             raise RuntimeError(f"cannot spawn llama-server ({binary}): {e}")
